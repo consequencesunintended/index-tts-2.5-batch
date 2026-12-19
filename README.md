@@ -1,3 +1,70 @@
+# IndexTTS-2.5 – Enhanced Fork (Batching + Duration Control + Speed)
+
+This repository is a modified fork of [IndexTTS](https://github.com/index-tts/index-tts), updated to **IndexTTS-2.5**.
+It stays fully compatible with the original project and adds batched inference and control over speaking speed / output duration.
+
+All changes are in **`indextts/infer_v2_5.py`**:
+
+### ✅ New Features
+
+* **Batch Inference (`infer_batch`)**
+  Generate audio for **multiple speakers / texts / languages / outputs in one pass**. Every text is split into segments and the GPT
+  autoregressive stage runs on **all segments of all items together**, instead of one segment at a time.
+* **Target Audio Duration (`target_length_ms`)**
+  Set the **exact length** of the output file (interval silences included), globally or **per item** in a batch.
+* **Speed Control (`speed`)**
+  Speaking-rate multiplier (`1.2` = 20% faster). Works alongside upstream's `duration_factor` (effective length = `duration_factor / speed`), per item in a batch too.
+* **Per-item everything** – speaker prompt, language, emotion prompt / vector / text, `emo_alpha`, `speed`, `duration_factor` and `target_length_ms` accept one value for the whole batch or a list.
+* **`gpt_batch_size`** to cap how many segments go through the GPT at once (defaults to 4 in low-VRAM mode).
+* **`batch_segments=True`** in `infer()` uses the batched path for one long text.
+* Drop-in: `infer()` behaves exactly like upstream unless you pass `speed`, `target_length_ms` or `batch_segments`.
+
+### 🚀 Usage
+
+```python
+from indextts.infer_v2_5 import IndexTTS2
+
+tts = IndexTTS2(cfg_path="checkpoints/config.yaml", model_dir="checkpoints", use_bf16=True)
+```
+
+#### Single inference
+
+```python
+tts.infer(
+    spk_audio_prompt="speaker.wav",
+    text="Hello world!",
+    output_path="out.wav",
+    lang="en",
+    speed=1.2,               # optional: 20% faster
+    target_length_ms=5000,   # optional: output is exactly 5 s (overrides speed)
+)
+```
+
+#### Batch inference
+
+```python
+tts.infer_batch(
+    spk_audio_prompts=["s1.wav", "s2.wav"],   # or one path for every item
+    texts=["Hello", "大家好"],
+    output_paths=["out1.wav", "out2.wav"],    # None -> returns (sampling_rate, int16 array) per item
+    langs=["en", "zh"],                       # or one language for every item
+    speed=[1.0, 1.25],                        # scalar or per item
+    target_length_ms=[4000, None],            # per-item durations; None -> use speed
+)
+```
+
+Notes:
+* `target_length_ms` counts the `interval_silence` inserted between segments, so the saved file has the requested length (within one mel frame, ~12 ms).
+* Stretching beyond 0.5x–2.0x of the natural length still runs but logs a warning; quality degrades there.
+* `target_length_ms` and `batch_segments` cannot be combined with `stream_return=True` (the length needs all segments first).
+
+### 🔗 Credits
+
+All base models, structure, and original implementation belong to the **IndexTTS** team.
+This fork only extends the inference logic.
+
+---
+
 <div align="center">
 
 <picture>

@@ -502,11 +502,76 @@ class IndexTTS2:
 
         return emo_vector
 
+    def _prepare_text_segments(self, text, lang, max_text_tokens_per_segment, text_normalization=True):
+        """
+        Normalize ``text`` for ``lang``, split it into segments and tokenize each one.
+
+        Returns:
+            segments: list of segment strings.
+            segment_tokens: list of ``[1, L]`` int tensors on ``self.device``, each
+                ``<lang prefix> + segment`` followed by one stop-text token.
+        """
+        lang_prefix = f'<|{lang.lower()}|> '
+
+        text = self.text_process.clean_pattern.sub(lambda x: self.text_process.char_rep_map[x.group()], text)
+
+        if text_normalization:
+            if lang.lower() in ['zh', 'zhen', 'en']:
+                text = self.text_process.normalize(text)
+            elif lang.lower() in ['ja', 'es']:
+                text = nemo_text_normalize(text, lang.lower())
+            print(f'text after normalization: {text}')
+
+        if lang.lower() in ['ja', 'zh', 'zhen', 'en']:
+            text = text.lower()
+        if lang.lower() == 'es':
+            text = text.upper()
+        text = apply_pronunciation_annotations(text)
+
+        if lang.lower() == 'ja':
+            text = self.ja_text_process.process_ja_text(text)
+        text = re.sub(r'<\|([^|]+)\|>', lambda m: f'<|{m.group(1).upper()}|>', text)
+        segments = self.split_text_by_tokens(text, max_text_tokens_per_segment, lang_prefix)
+        segment_tokens = []
+        for seg_text in segments:
+            toks = self.tokenizer.encode(lang_prefix + seg_text, allowed_special='all')
+            toks = torch.IntTensor(toks).unsqueeze(0).to(self.device)
+            segment_tokens.append(F.pad(toks, (0, 1), value=1))
+        return segments, segment_tokens
+
     # 原始推理模式
     def infer(self, spk_audio_prompt, text, output_path, lang,
               emo_audio_prompt=None, emo_alpha=1.0,
               emo_vector=None, use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
-              verbose=False, max_text_tokens_per_segment=120, stream_return=False, more_segment_before=0, duration_factor=1.0, text_normalization=True, **generation_kwargs):
+              verbose=False, max_text_tokens_per_segment=120, stream_return=False, more_segment_before=0, duration_factor=1.0, text_normalization=True,
+              speed=1.0, target_length_ms=None, batch_segments=False, **generation_kwargs):
+        """
+        Synthesize ``text`` with the voice in ``spk_audio_prompt``.
+
+        Speed / duration control (in addition to the upstream ``duration_factor``):
+            speed (float): speaking rate, 1.0 = normal, 1.25 = 25% faster, 0.8 = slower.
+                Combined with ``duration_factor`` as ``duration_factor / speed``.
+            target_length_ms (float | None): if > 0, stretch or compress the speech so the
+                output file lasts this many milliseconds (including ``interval_silence``).
+                Overrides ``speed`` and ``duration_factor``. Not available with ``stream_return``.
+            batch_segments (bool): generate the GPT codes for all text segments in one
+                batched call (see ``infer_batch``). Faster for long, multi-segment text.
+        """
+        use_target = target_length_ms is not None and target_length_ms > 0
+        if use_target or batch_segments:
+            if stream_return:
+                raise ValueError("target_length_ms / batch_segments cannot be combined with stream_return=True")
+            return self.infer_batch(
+                [spk_audio_prompt], [text], [output_path], lang,
+                emo_audio_prompts=[emo_audio_prompt], emo_alpha=emo_alpha, emo_vectors=[emo_vector],
+                use_emo_text=use_emo_text, emo_texts=[emo_text], use_random=use_random,
+                interval_silence=interval_silence, verbose=verbose,
+                max_text_tokens_per_segment=max_text_tokens_per_segment,
+                duration_factor=duration_factor, speed=speed,
+                target_length_ms=target_length_ms if use_target else None,
+                text_normalization=text_normalization, **generation_kwargs,
+            )[0]
+        duration_factor = self._effective_duration_factor(duration_factor, speed)
         if self.low_vram and not stream_return and len(text) > 40:
             segments = self.split_text_by_punctuation(text, max_chars=40)
             if verbose:
@@ -693,33 +758,9 @@ class IndexTTS2:
             emo_cond_emb = self.cache_emo_cond
 
         self._set_gr_progress(0.1, "text processing...")
-        lang_prefix = f'<|{lang.lower()}|> '
-
-        text = self.text_process.clean_pattern.sub(lambda x: self.text_process.char_rep_map[x.group()], text)
-
-        if text_normalization:
-            if lang.lower() in ['zh', 'zhen', 'en']:
-                text = self.text_process.normalize(text)
-            elif lang.lower() in ['ja', 'es']:
-                text = nemo_text_normalize(text, lang.lower())
-            print(f'text after normalization: {text}')
-
-        if lang.lower() in ['ja', 'zh', 'zhen', 'en']:
-            text = text.lower()
-        if lang.lower() == 'es':
-            text = text.upper()
-        text = apply_pronunciation_annotations(text)
-
-        if lang.lower() == 'ja':
-            text = self.ja_text_process.process_ja_text(text)
-        text = re.sub(r'<\|([^|]+)\|>', lambda m: f'<|{m.group(1).upper()}|>', text)
-        segments = self.split_text_by_tokens(text, max_text_tokens_per_segment, lang_prefix)
+        segments, segment_tokens = self._prepare_text_segments(
+            text, lang, max_text_tokens_per_segment, text_normalization)
         segments_count = len(segments)
-        segment_tokens = []
-        for seg_text in segments:
-            toks = self.tokenizer.encode(lang_prefix + seg_text, allowed_special='all')
-            toks = torch.IntTensor(toks).unsqueeze(0).to(self.device)
-            segment_tokens.append(F.pad(toks, (0, 1), value=1))
         lang = torch.LongTensor([lang_to_token(lang)]).to(self.device)
         if verbose:
             print("segments count:", segments_count)
@@ -896,6 +937,428 @@ class IndexTTS2:
             wav_data = wav.type(torch.int16)
             wav_data = wav_data.numpy().T
             yield (sampling_rate, wav_data)
+
+
+    # ------------------------------------------------------------------
+    # Batched inference + speed / duration control
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _effective_duration_factor(duration_factor=1.0, speed=1.0):
+        """Fold ``speed`` (rate multiplier) into ``duration_factor`` (length multiplier)."""
+        duration_factor = 1.0 if duration_factor is None else float(duration_factor)
+        speed = 1.0 if speed is None else float(speed)
+        if speed <= 0:
+            raise ValueError(f"speed must be > 0, got {speed}")
+        if duration_factor <= 0:
+            raise ValueError(f"duration_factor must be > 0, got {duration_factor}")
+        return duration_factor / speed
+
+    @staticmethod
+    def _broadcast(value, n, name):
+        """Return ``value`` as a list of ``n`` per-item values (a scalar is repeated)."""
+        if hasattr(value, "tolist") and not isinstance(value, str):
+            value = value.tolist()  # torch / numpy arrays (scalars become Python scalars)
+        if isinstance(value, (list, tuple)):
+            if len(value) != n:
+                raise ValueError(f"`{name}` has {len(value)} entries but the batch has {n} items")
+            return list(value)
+        return [value] * n
+
+    @staticmethod
+    def _plan_segment_frames(base_frames, seg_item, duration_factors, target_length_ms,
+                             interval_silence, sampling_rate, hop_length):
+        """
+        Decide how many mel frames each segment is stretched to.
+
+        Args:
+            base_frames: per-segment natural length in mel frames (before any speed change).
+            seg_item: per-segment index of the batch item it belongs to.
+            duration_factors: per-item length multiplier (``duration_factor / speed``).
+            target_length_ms: per-item desired output length in ms, or None / <= 0 to use
+                the item's duration factor instead.
+            interval_silence: ms of silence inserted between an item's segments.
+
+        Returns:
+            list[int]: target mel frames per segment.
+        """
+        frames = [max(1, int(base_frames[b] * duration_factors[seg_item[b]])) for b in range(len(base_frames))]
+        for i, target_ms in enumerate(target_length_ms):
+            if target_ms is None or target_ms <= 0:
+                continue
+            segs = [b for b, item in enumerate(seg_item) if item == i]
+            total_base = sum(base_frames[b] for b in segs)
+            if not segs or total_base <= 0:
+                continue
+            silence_ms = max(0, interval_silence) * (len(segs) - 1)
+            speech_ms = target_ms - silence_ms
+            if speech_ms <= 0:
+                warnings.warn(
+                    f"target_length_ms={target_ms} for item {i} is shorter than its "
+                    f"{silence_ms} ms of interval silence; ignoring the silence in the budget.",
+                    category=RuntimeWarning,
+                )
+                speech_ms = target_ms
+            desired_frames = speech_ms / 1000.0 * sampling_rate / hop_length
+            ratio = desired_frames / total_base
+            if not 0.5 <= ratio <= 2.0:
+                warnings.warn(
+                    f"target_length_ms={target_ms} for item {i} needs a {1.0 / ratio:.2f}x speed change; "
+                    f"quality may degrade outside 0.5x-2.0x.",
+                    category=RuntimeWarning,
+                )
+            # distribute with cumulative rounding so the item's frames add up exactly
+            acc, prev = 0.0, 0
+            for b in segs:
+                acc += base_frames[b] * ratio
+                cur = int(round(acc))
+                frames[b] = max(1, cur - prev)
+                prev += frames[b]
+        return frames
+
+    @torch.no_grad()
+    def _get_spk_conditions(self, spk_audio_prompt, verbose=False):
+        """Speaker conditions ``(spk_cond_emb, style, prompt_condition, ref_mel)`` for one prompt."""
+        if self.cache_spk_cond is not None and self.cache_spk_audio_prompt == spk_audio_prompt:
+            return self.cache_spk_cond, self.cache_s2mel_style, self.cache_s2mel_prompt, self.cache_mel
+        audio, sr = self._load_and_cut_audio(spk_audio_prompt, 15, verbose)
+        audio_22k = torchaudio.transforms.Resample(sr, 22050)(audio)
+        audio_16k = torchaudio.transforms.Resample(sr, 16000)(audio)
+
+        inputs = self.extract_features(audio_16k, sampling_rate=16000, return_tensors="pt")
+        input_features = inputs["input_features"].to(self.device)
+        attention_mask = inputs["attention_mask"].to(self.device)
+        spk_cond_emb = self.get_emb(input_features, attention_mask)
+        ref_mel = self.mel_fn(audio_22k.to(spk_cond_emb.device).float())
+        ref_target_lengths = torch.LongTensor([ref_mel.size(2)]).to(ref_mel.device)
+
+        feat = torchaudio.compliance.kaldi.fbank(audio_16k.to(ref_mel.device),
+                                                num_mel_bins=80,
+                                                dither=0,
+                                                sample_frequency=16000)
+        feat = feat - feat.mean(dim=0, keepdim=True)
+        style = self.campplus_model(feat.unsqueeze(0))  # [1, 192]
+
+        prompt_condition = self.s2mel.models['length_regulator'](
+            spk_cond_emb,
+            ylens=ref_target_lengths,
+            n_quantizers=3,
+            f0=None)[0]
+        return spk_cond_emb, style, prompt_condition, ref_mel
+
+    @torch.no_grad()
+    def _get_emo_cond(self, emo_audio_prompt, verbose=False):
+        if self.cache_emo_cond is not None and self.cache_emo_audio_prompt == emo_audio_prompt:
+            return self.cache_emo_cond
+        emo_audio, _ = self._load_and_cut_audio(emo_audio_prompt, 15, verbose, sr=16000)
+        emo_inputs = self.extract_features(emo_audio, sampling_rate=16000, return_tensors="pt")
+        emo_input_features = emo_inputs["input_features"].to(self.device)
+        emo_attention_mask = emo_inputs["attention_mask"].to(self.device)
+        return self.get_emb(emo_input_features, emo_attention_mask)
+
+    @torch.no_grad()
+    def infer_batch(self, spk_audio_prompts, texts, output_paths, langs,
+                    emo_audio_prompts=None, emo_alpha=1.0, emo_vectors=None,
+                    use_emo_text=False, emo_texts=None, use_random=False, interval_silence=200,
+                    verbose=False, max_text_tokens_per_segment=120,
+                    duration_factor=1.0, speed=1.0, target_length_ms=None,
+                    text_normalization=True, gpt_batch_size=None, **generation_kwargs):
+        """
+        Synthesize several texts at once.
+
+        Every text is split into segments, and the GPT autoregressive stage runs on all
+        segments of all items together (in chunks of ``gpt_batch_size``); the codec,
+        s2mel and BigVGAN stages then run per segment. Each item can have its own
+        speaker, language, emotion, speed and target duration.
+
+        Per-item arguments accept either one value for the whole batch or a list with
+        one entry per text: ``spk_audio_prompts``, ``output_paths``, ``langs``,
+        ``emo_audio_prompts``, ``emo_alpha``, ``emo_vectors`` (a single 8-float vector or
+        a list of vectors / None), ``use_emo_text``, ``emo_texts``, ``duration_factor``,
+        ``speed`` and ``target_length_ms``.
+
+        Args:
+            output_paths: where to save each item; ``None`` returns ``(sampling_rate, int16 ndarray)``
+                for that item instead.
+            speed: speaking rate (1.0 normal, >1 faster). Effective length = duration_factor / speed.
+            target_length_ms: desired length of each output file in ms (silences included);
+                None / <= 0 falls back to speed / duration_factor for that item.
+            gpt_batch_size: max segments per GPT call. None = all at once
+                (4 when low-VRAM mode is active).
+
+        Returns:
+            list: one entry per text, the saved path or ``(sampling_rate, wav_data)``.
+        """
+        print(">> starting batched inference...")
+        self._set_gr_progress(0, "starting batched inference...")
+        start_time = time.perf_counter()
+
+        texts = [texts] if isinstance(texts, str) else list(texts)
+        N = len(texts)
+        if N == 0:
+            return []
+        spk_audio_prompts = self._broadcast(spk_audio_prompts, N, "spk_audio_prompts")
+        output_paths = self._broadcast(output_paths, N, "output_paths")
+        langs = self._broadcast(langs, N, "langs")
+        emo_audio_prompts = self._broadcast(emo_audio_prompts, N, "emo_audio_prompts")
+        emo_alphas = self._broadcast(emo_alpha, N, "emo_alpha")
+        if emo_vectors is not None and len(emo_vectors) > 0 and all(
+                isinstance(x, (int, float)) for x in emo_vectors):
+            emo_vectors = [list(emo_vectors)] * N  # one emotion vector for every item
+        emo_vectors = self._broadcast(emo_vectors, N, "emo_vectors")
+        use_emo_texts = self._broadcast(use_emo_text, N, "use_emo_text")
+        emo_texts = self._broadcast(emo_texts, N, "emo_texts")
+        speeds = self._broadcast(speed, N, "speed")
+        duration_factors = self._broadcast(duration_factor, N, "duration_factor")
+        target_length_ms = self._broadcast(target_length_ms, N, "target_length_ms")
+        item_factors = [self._effective_duration_factor(d, s) for d, s in zip(duration_factors, speeds)]
+        print(f">> batch items: {N}")
+
+        # ------------------------------------------------------------------
+        # 1) per-item speaker / emotion conditioning (each unique prompt once)
+        # ------------------------------------------------------------------
+        self._set_gr_progress(0.05, "reference audio processing...")
+        spk_cache, emo_cache = {}, {}
+        items = []
+        for i in range(N):
+            spk_audio_prompt = spk_audio_prompts[i]
+            emo_audio_prompt = emo_audio_prompts[i]
+            alpha = emo_alphas[i]
+            emo_vector = emo_vectors[i]
+
+            if use_emo_texts[i] or emo_vector is not None:
+                # emotion comes from text / vector, not from an emotion reference voice
+                emo_audio_prompt = None
+            if use_emo_texts[i]:
+                if self.qwen_emo is None:
+                    raise RuntimeError(
+                        "use_emo_text=True requires QwenEmotion, but it was not loaded at init "
+                        "(use_qwen_emo=False). Re-construct IndexTTS2 with use_qwen_emo=True."
+                    )
+                emo_text = emo_texts[i] if emo_texts[i] is not None else texts[i]
+                emo_dict = self.qwen_emo.inference(emo_text)
+                print(f"[{i}] detected emotion vectors from text: {emo_dict}")
+                emo_vector = list(emo_dict.values())
+            if emo_vector is not None:
+                emo_vector_scale = max(0.0, min(1.0, alpha))
+                if emo_vector_scale != 1.0:
+                    emo_vector = [int(x * emo_vector_scale * 10000) / 10000 for x in emo_vector]
+            if emo_audio_prompt is None:
+                emo_audio_prompt = spk_audio_prompt
+                alpha = 1.0
+
+            if spk_audio_prompt not in spk_cache:
+                spk_cache[spk_audio_prompt] = self._get_spk_conditions(spk_audio_prompt, verbose)
+            spk_cond_emb, style, prompt_condition, ref_mel = spk_cache[spk_audio_prompt]
+            if emo_audio_prompt not in emo_cache:
+                emo_cache[emo_audio_prompt] = self._get_emo_cond(emo_audio_prompt, verbose)
+            emo_cond_emb = emo_cache[emo_audio_prompt]
+
+            with torch.amp.autocast(spk_cond_emb.device.type, enabled=self.dtype is not None, dtype=self.dtype):
+                emovec = self.gpt.merge_emovec(
+                    spk_cond_emb,
+                    emo_cond_emb,
+                    torch.tensor([spk_cond_emb.shape[1]], device=self.device),
+                    torch.tensor([emo_cond_emb.shape[1]], device=self.device),
+                    alpha=alpha,
+                )
+                if emo_vector is not None:
+                    weight_vector = torch.tensor(emo_vector, device=self.device)
+                    if use_random:
+                        random_index = [random.randint(0, x - 1) for x in self.emo_num]
+                    else:
+                        random_index = [find_most_similar_cosine(style, tmp) for tmp in self.spk_matrix]
+                    emo_matrix = torch.cat(
+                        [tmp[index].unsqueeze(0) for index, tmp in zip(random_index, self.emo_matrix)], 0)
+                    emovec_mat = torch.sum(weight_vector.unsqueeze(1) * emo_matrix, 0).unsqueeze(0)
+                    emovec = emovec_mat + (1 - torch.sum(weight_vector)) * emovec
+
+            items.append({
+                "spk_cond_emb": spk_cond_emb,
+                "style": style,
+                "prompt_condition": prompt_condition,
+                "ref_mel": ref_mel,
+                "emovec": emovec,
+                "lang_token": lang_to_token(langs[i]),
+            })
+
+        # ------------------------------------------------------------------
+        # 2) text -> segments for every item, flattened into one list
+        # ------------------------------------------------------------------
+        self._set_gr_progress(0.1, "text processing...")
+        seg_item, seg_tokens = [], []
+        for i in range(N):
+            segments, segment_tokens = self._prepare_text_segments(
+                texts[i], langs[i], max_text_tokens_per_segment, text_normalization)
+            if verbose:
+                print(f"[{i}] segments count: {len(segments)}")
+                print(*segments, sep="\n")
+            for toks in segment_tokens:
+                seg_item.append(i)
+                seg_tokens.append(toks.squeeze(0))
+        B = len(seg_tokens)
+        print(f">> total segments across batch: {B}")
+
+        # ------------------------------------------------------------------
+        # 3) batched GPT autoregressive generation
+        # ------------------------------------------------------------------
+        do_sample = generation_kwargs.pop("do_sample", True)
+        top_p = generation_kwargs.pop("top_p", 0.8)
+        top_k = generation_kwargs.pop("top_k", 30)
+        temperature = generation_kwargs.pop("temperature", 0.8)
+        autoregressive_batch_size = 1
+        length_penalty = generation_kwargs.pop("length_penalty", 0.0)
+        num_beams = generation_kwargs.pop("num_beams", 3)
+        repetition_penalty = generation_kwargs.pop("repetition_penalty", 10.0)
+        max_mel_tokens = generation_kwargs.pop("max_mel_tokens", 1500)
+        sampling_rate = 22050
+        hop_length = self.cfg.s2mel['preprocess_params']['spect_params']['hop_length']
+
+        if gpt_batch_size is None:
+            gpt_batch_size = 4 if self.low_vram else B
+        gpt_batch_size = max(1, int(gpt_batch_size))
+        # longest first, so each chunk holds similar lengths and wastes little padding
+        order = sorted(range(B), key=lambda b: seg_tokens[b].numel(), reverse=True)
+
+        gpt_gen_time = 0.0
+        s2mel_time = 0.0
+        bigvgan_time = 0.0
+        has_warned = False
+        seg_codes = [None] * B
+        for start in range(0, B, gpt_batch_size):
+            idx = order[start:start + gpt_batch_size]
+            self._set_gr_progress(0.15 + 0.35 * start / B,
+                                  f"GPT generation {start + 1}-{start + len(idx)}/{B}...")
+            text_batch = pad_sequence([seg_tokens[b] for b in idx], batch_first=True,
+                                      padding_value=self.gpt.stop_text_token)  # [b, L]
+            lang_batch = torch.LongTensor([items[seg_item[b]]["lang_token"] for b in idx]).to(self.device)
+            style_batch = torch.cat([items[seg_item[b]]["style"] for b in idx], 0).unsqueeze(1)  # [b, 1, 192]
+            emovec_batch = torch.cat([items[seg_item[b]]["emovec"] for b in idx], 0)  # [b, dim]
+            # in campplus mode the speaker condition comes from `campplus_embedding`;
+            # speech_condition is only a placeholder here.
+            ref_cond = items[seg_item[idx[0]]]["spk_cond_emb"]
+
+            m_start_time = time.perf_counter()
+            with torch.amp.autocast(text_batch.device.type, enabled=self.dtype is not None, dtype=self.dtype):
+                codes, _ = self.gpt.inference_speech(
+                    ref_cond,
+                    text_batch,
+                    lang_batch,
+                    cond_lengths=torch.tensor([ref_cond.shape[1]], device=self.device),
+                    emo_vec=emovec_batch,
+                    campplus_embedding=style_batch,
+                    do_sample=do_sample,
+                    top_p=top_p,
+                    top_k=top_k,
+                    temperature=temperature,
+                    num_return_sequences=autoregressive_batch_size,
+                    length_penalty=length_penalty,
+                    num_beams=num_beams,
+                    repetition_penalty=repetition_penalty,
+                    max_generate_length=max_mel_tokens,
+                    **generation_kwargs
+                )
+            gpt_gen_time += time.perf_counter() - m_start_time
+
+            for k, b in enumerate(idx):
+                code = codes[k]
+                stop = (code == self.stop_mel_token).nonzero(as_tuple=False)
+                if stop.numel() > 0:
+                    code = code[:stop[0].item()]
+                elif not has_warned:
+                    warnings.warn(
+                        f"WARN: generation stopped due to exceeding `max_mel_tokens` ({max_mel_tokens}). "
+                        f"Consider reducing `max_text_tokens_per_segment`({max_text_tokens_per_segment}) "
+                        f"or increasing `max_mel_tokens`.",
+                        category=RuntimeWarning
+                    )
+                    has_warned = True
+                seg_codes[b] = code.unsqueeze(0)  # [1, T]
+
+        # ------------------------------------------------------------------
+        # 4) codec decode, duration planning, s2mel + BigVGAN per segment
+        # ------------------------------------------------------------------
+        seg_latents = []
+        with torch.amp.autocast(self.device.split(":")[0], enabled=False):
+            for b in range(B):
+                if seg_codes[b].shape[1] == 0:
+                    seg_latents.append(None)
+                else:
+                    seg_latents.append(self.semantic_codec.decode(seg_codes[b]))
+        base_frames = [0.0 if S is None else S.shape[1] * 1.72 for S in seg_latents]
+        seg_frames = self._plan_segment_frames(base_frames, seg_item, item_factors, target_length_ms,
+                                               interval_silence, sampling_rate, hop_length)
+
+        wavs_per_item = [[] for _ in range(N)]
+        diffusion_steps = 25
+        inference_cfg_rate = 0.7
+        for b in range(B):
+            self._set_gr_progress(0.5 + 0.4 * b / B, f"speech synthesis {b + 1}/{B}...")
+            item = items[seg_item[b]]
+            S_infer = seg_latents[b]
+            if S_infer is None:
+                # the GPT stopped immediately: keep the timing with silence
+                wavs_per_item[seg_item[b]].append(torch.zeros(1, seg_frames[b] * hop_length))
+                continue
+            with torch.amp.autocast(S_infer.device.type, enabled=False):
+                m_start_time = time.perf_counter()
+                target_lengths = torch.LongTensor([seg_frames[b]]).to(S_infer.device)
+                cond = self.s2mel.models['length_regulator'](S_infer,
+                                                             ylens=target_lengths,
+                                                             n_quantizers=3,
+                                                             f0=None)[0]
+                prompt_condition, ref_mel = item["prompt_condition"], item["ref_mel"]
+                cat_condition = torch.cat([prompt_condition, cond], dim=1)
+                vc_target = self.s2mel.models['cfm'].inference(cat_condition,
+                                                               torch.LongTensor([cat_condition.size(1)]).to(
+                                                                   cond.device),
+                                                               ref_mel, item["style"], None, diffusion_steps,
+                                                               inference_cfg_rate=inference_cfg_rate)
+                vc_target = vc_target[:, :, ref_mel.size(-1):]
+                s2mel_time += time.perf_counter() - m_start_time
+
+                m_start_time = time.perf_counter()
+                wav = self.bigvgan(vc_target.float()).squeeze().unsqueeze(0)
+                bigvgan_time += time.perf_counter() - m_start_time
+                wav = wav.squeeze(1)
+            wav = torch.clamp(32767 * wav, -32767.0, 32767.0)
+            wavs_per_item[seg_item[b]].append(wav.cpu())
+
+        # ------------------------------------------------------------------
+        # 5) join segments per item and save / return
+        # ------------------------------------------------------------------
+        self._set_gr_progress(0.9, "saving audio...")
+        results = []
+        total_audio_seconds = 0.0
+        for i in range(N):
+            wavs = self.insert_interval_silence(wavs_per_item[i], sampling_rate=sampling_rate,
+                                                interval_silence=interval_silence)
+            wav = torch.cat(wavs, dim=1)
+            wav = fade_out_tail(wav, sampling_rate)
+            total_audio_seconds += wav.shape[-1] / sampling_rate
+            if verbose:
+                print(f">> [{i}] generated audio length: {wav.shape[-1] / sampling_rate:.2f} seconds")
+            output_path = output_paths[i]
+            if output_path:
+                if os.path.isfile(output_path):
+                    os.remove(output_path)
+                if os.path.dirname(output_path) != "":
+                    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+                save_pcm_wav(output_path, wav, sampling_rate)
+                print(f">> [{i}] wav file saved to: {output_path}")
+                results.append(output_path)
+            else:
+                results.append((sampling_rate, wav.type(torch.int16).numpy().T))
+
+        end_time = time.perf_counter()
+        print(f">> gpt_gen_time (batched): {gpt_gen_time:.2f} seconds")
+        print(f">> s2mel_time: {s2mel_time:.2f} seconds")
+        print(f">> bigvgan_time: {bigvgan_time:.2f} seconds")
+        print(f">> Total inference time: {end_time - start_time:.2f} seconds")
+        print(f">> Generated audio length: {total_audio_seconds:.2f} seconds")
+        if total_audio_seconds > 0:
+            print(f">> RTF: {(end_time - start_time) / total_audio_seconds:.4f}")
+        return results
 
 
 def find_most_similar_cosine(query_vector, matrix):
